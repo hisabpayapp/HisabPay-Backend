@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
 
     FIREBASE_CREDENTIALS_PATH: Optional[str] = None
+    FIREBASE_CREDENTIALS_JSON: Optional[str] = None
     FIREBASE_PROJECT_ID: Optional[str] = None
     FIREBASE_STORAGE_BUCKET: Optional[str] = None
 
@@ -43,8 +44,8 @@ class Settings(BaseSettings):
                 raise ValueError("Set a unique JWT_SECRET_KEY of at least 32 characters in production.")
             if "*" in self.CORS_ORIGINS:
                 raise ValueError("Wildcard CORS origins are not allowed in production.")
-            if not self.FIREBASE_CREDENTIALS_PATH:
-                raise ValueError("Firebase credentials are required in production.")
+            if not self.FIREBASE_CREDENTIALS_PATH and not self.FIREBASE_CREDENTIALS_JSON:
+                raise ValueError("Firebase credentials (FIREBASE_CREDENTIALS_PATH or FIREBASE_CREDENTIALS_JSON) are required in production.")
         return self
 
 settings = Settings()
