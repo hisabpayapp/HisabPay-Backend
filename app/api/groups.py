@@ -95,10 +95,8 @@ def add_group_expense(group_id: str, payload: GroupExpenseCreate, current_user: 
         "status": "success",
         "title": payload.title,
         "total_amount": total_amount,
+        "currency": payload.currency or "INR",
         "settlements": result["settlements"],
-    }
-        "currency": curr,
-        "settlements": settlements
     }
 
 @router.get("/{group_id}/share-summary")
