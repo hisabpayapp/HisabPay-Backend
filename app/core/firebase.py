@@ -19,6 +19,10 @@ def _resolve_credentials_path(cred_path: str) -> Optional[str]:
     for path in candidates:
         if path and os.path.isfile(path):
             return path
+    if os.path.isdir("/etc/secrets"):
+        for fname in sorted(os.listdir("/etc/secrets")):
+            if fname.lower().endswith(".json"):
+                return os.path.join("/etc/secrets", fname)
     return None
 
 
