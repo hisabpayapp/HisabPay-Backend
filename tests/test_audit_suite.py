@@ -1,3 +1,5 @@
+import io
+import zipfile
 from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 from main import app
@@ -163,3 +165,131 @@ def test_budgets_subscriptions_emis_ai_and_backup():
     assert backup.status_code == 200
     restore = client.post("/api/auth/restore", json=backup.json(), headers=h)
     assert restore.status_code == 200
+
+
+def _build_minimal_xlsx_bytes() -> bytes:
+    buf = io.BytesIO()
+    shared_strings = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>Date</t></si>
+  <si><t>Narration</t></si>
+  <si><t>Debit</t></si>
+  <si><t>UPI Netflix</t></si>
+</sst>"""
+    sheet1 = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="B1" t="s"><v>1</v></c>
+      <c r="C1" t="s"><v>2</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>2026-12-01</t></is></c>
+      <c r="B2" t="s"><v>3</v></c>
+      <c r="C2"><v>649</v></c>
+    </row>
+  </sheetData>
+</worksheet>"""
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/sharedStrings.xml", shared_strings)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1)
+    return buf.getvalue()
+
+
+def test_unified_modules_reconcile_health_timeline_sources_ai_xlsx():
+    h = _auth_headers("audit_unified12@example.com", "Unified Tester")
+    cid = client.post("/api/contacts", json={"name": "Netflix"}, headers=h).json()["id"]
+    now = datetime.now(timezone.utc).isoformat()
+
+    # 1. Create matching cross-source transactions -> Reconciliation
+    t1 = client.post(
+        "/api/transactions",
+        json={
+            "contact_id": cid,
+            "amount": 649,
+            "direction": "outgoing",
+            "classification": "transfer",
+            "payment_method": "Google Pay",
+            "reference_id": "UTR123456789012",
+            "transaction_date": now,
+            "description": "Netflix Plan",
+            "source": "manual",
+            "status": "confirmed",
+        },
+        headers=h,
+    ).json()
+    t2 = client.post(
+        "/api/transactions",
+        json={
+            "contact_id": cid,
+            "amount": 649,
+            "direction": "outgoing",
+            "classification": "transfer",
+            "payment_method": "Google Pay",
+            "reference_id": "UTR123456789012",
+            "transaction_date": now,
+            "description": "Netflix Plan UPI",
+            "source": "notification",
+            "status": "pending_review",
+        },
+        headers=h,
+    ).json()
+
+    cands = client.get("/api/transactions/reconcile/candidates", headers=h)
+    assert cands.status_code == 200
+    assert any(c["confidence"] >= 0.9 for c in cands.json())
+
+    merge = client.post(
+        "/api/transactions/reconcile/merge",
+        json={
+            "primary_transaction_id": t1["id"],
+            "duplicate_transaction_id": t2["id"],
+            "action": "mark_duplicate",
+        },
+        headers=h,
+    )
+    assert merge.status_code == 200
+    assert merge.json()["status"] == "reconciled"
+
+    # 2. Multi-bank & UPI summary
+    src = client.get("/api/sources/summary", headers=h)
+    assert src.status_code == 200
+    assert src.json()["total_tracked_outflow"] >= 649.0
+
+    # 3. Financial health score
+    health = client.get("/api/ledger/health", headers=h)
+    assert health.status_code == 200
+    assert 0 <= health.json()["overall_score"] <= 100
+    assert len(health.json()["components"]) == 5
+
+    # 4. Unified timeline
+    timeline = client.get("/api/ledger/timeline", headers=h)
+    assert timeline.status_code == 200
+    assert len(timeline.json()) >= 1
+
+    # 5. Smart subscription auto-detection
+    detected = client.get("/api/subscriptions/detect", headers=h)
+    assert detected.status_code == 200
+    assert any("netflix" in d["merchant"].lower() for d in detected.json())
+
+    # 6. AI assistant actionable draft
+    ai_res = client.post("/api/ai/query", json={"query": "Create food budget 5000"}, headers=h)
+    assert ai_res.status_code == 200
+    assert ai_res.json()["proposed_action"]["action_type"] == "create_budget"
+
+    # 7. XLSX Excel statement import preview
+    xlsx_bytes = _build_minimal_xlsx_bytes()
+    imp = client.post(
+        "/api/import/preview",
+        files={
+            "file": (
+                "statement.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        headers=h,
+    )
+    assert imp.status_code == 200
+    assert imp.json()["valid_transactions"] >= 1

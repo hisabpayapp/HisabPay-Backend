@@ -36,9 +36,11 @@ class HisabPayAIService:
         cls,
         user_query: str,
         contacts: List[ContactResponse],
-        transactions: List[TransactionResponse]
+        transactions: List[TransactionResponse],
+        budgets: Optional[List[Any]] = None,
+        emis: Optional[List[Any]] = None,
     ) -> AIQueryResponse:
-        """Process user's natural language question about their financial ledger."""
+        """Process user's natural language question and optional actionable drafts."""
         q_clean = user_query.strip().lower()
 
         # Update contacts to reflect current ledger state
@@ -49,6 +51,7 @@ class HisabPayAIService:
 
         kpis = LedgerCalculationEngine.calculate_dashboard_kpis(updated_contacts, transactions)
         name_map = {c.name.lower(): c for c in updated_contacts}
+        proposed_action = cls._detect_proposed_action(user_query, updated_contacts)
 
         # Check for OpenAI key
         if settings.OPENAI_API_KEY and settings.OPENAI_API_KEY != "your_openai_api_key_here":
@@ -78,12 +81,106 @@ class HisabPayAIService:
                     answer=answer,
                     date_range="All-time to date",
                     confidence=0.98,
-                    is_estimated=False
+                    is_estimated=False,
+                    proposed_action=proposed_action,
                 )
             except Exception:
                 pass
 
-        return cls._rule_based_query_resolver(q_clean, user_query, kpis, updated_contacts, transactions, name_map)
+        return cls._rule_based_query_resolver(
+            q_clean,
+            user_query,
+            kpis,
+            updated_contacts,
+            transactions,
+            name_map,
+            proposed_action=proposed_action,
+            budgets=budgets or [],
+            emis=emis or [],
+        )
+
+    @classmethod
+    def _detect_proposed_action(
+        cls,
+        user_query: str,
+        contacts: List[ContactResponse],
+    ) -> Optional[Dict[str, Any]]:
+        """Detect actionable intents so users can 1-tap create a budget, reminder, or subscription."""
+        lower = user_query.lower()
+        amt_match = re.search(r"(?:₹|rs\.?|inr)?\s*(\d+(?:,\d+)*(?:\.\d{1,2})?)", lower)
+        amt_val: Optional[float] = None
+        if amt_match:
+            try:
+                val = float(amt_match.group(1).replace(",", ""))
+                if val > 0:
+                    amt_val = val
+            except ValueError:
+                amt_val = None
+
+        wants_create = any(w in lower for w in ["create", "set", "add", "make", "start", "draft", "schedule", "track"])
+
+        # 1. Budget creation draft
+        if "budget" in lower and (wants_create or amt_val is not None):
+            category = "General"
+            if any(w in lower for w in ["food", "dining", "swiggy", "zomato", "restaurant"]):
+                category = "Food & Dining"
+            elif any(w in lower for w in ["grocer", "blinkit", "zepto", "market"]):
+                category = "Groceries"
+            elif any(w in lower for w in ["travel", "uber", "ola", "fuel", "flight"]):
+                category = "Travel"
+            elif any(w in lower for w in ["shop", "amazon", "flipkart", "clothes"]):
+                category = "Shopping"
+            elif any(w in lower for w in ["rent", "bill", "electric", "wifi", "utility"]):
+                category = "Rent & Utilities"
+            elif any(w in lower for w in ["movie", "entertain", "fun"]):
+                category = "Entertainment"
+            limit_amt = amt_val if amt_val else 5000.0
+            return {
+                "action_type": "create_budget",
+                "label": f"Create ₹{limit_amt:,.0f} {category} Budget",
+                "payload": {
+                    "category": category,
+                    "monthly_limit": limit_amt,
+                    "currency": "INR",
+                },
+            }
+
+        # 2. Reminder creation draft
+        if "remind" in lower or "reminder" in lower:
+            target = next((c for c in contacts if c.name.lower() in lower), None)
+            if not target:
+                debtors = sorted([c for c in contacts if c.amount_owed_to_user > 0], key=lambda c: c.amount_owed_to_user, reverse=True)
+                target = debtors[0] if debtors else None
+            if target:
+                rem_amt = amt_val if amt_val else (target.amount_owed_to_user if target.amount_owed_to_user > 0 else 500.0)
+                return {
+                    "action_type": "create_reminder",
+                    "label": f"Draft Reminder for {target.name} (₹{rem_amt:,.0f})",
+                    "payload": {
+                        "contact_id": target.id,
+                        "contact_name": target.name,
+                        "amount": rem_amt,
+                        "message": f"Friendly reminder for pending ₹{rem_amt:,.0f} balance.",
+                        "due_in_days": 3,
+                    },
+                }
+
+        # 3. Subscription tracking draft
+        if any(w in lower for w in ["subscription", "recurring", "auto pay"]) and amt_val:
+            known = ["netflix", "spotify", "prime", "hotstar", "youtube", "icloud", "chatgpt", "gym", "wifi", "airtel", "jio"]
+            sub_name = next((k.title() for k in known if k in lower), "Recurring Plan")
+            return {
+                "action_type": "create_subscription",
+                "label": f"Track {sub_name} (₹{amt_val:,.0f}/mo)",
+                "payload": {
+                    "name": sub_name,
+                    "amount": amt_val,
+                    "billing_cycle": "monthly",
+                    "category": "Subscriptions",
+                },
+            }
+
+        return None
 
     @classmethod
     def parse_voice_transaction(
@@ -414,9 +511,87 @@ class HisabPayAIService:
         kpis: Any,
         contacts: List[ContactResponse],
         transactions: List[TransactionResponse],
-        name_map: Dict[str, ContactResponse]
+        name_map: Dict[str, ContactResponse],
+        proposed_action: Optional[Dict[str, Any]] = None,
+        budgets: Optional[List[Any]] = None,
+        emis: Optional[List[Any]] = None,
     ) -> AIQueryResponse:
-        """Deterministic resolver for common financial queries."""
+        """Deterministic resolver for common financial queries and draft actions."""
+        budgets = budgets or []
+        emis = emis or []
+
+        if proposed_action and any(w in q_lower for w in ["create", "set", "add", "make", "draft", "schedule", "remind", "track"]):
+            return AIQueryResponse(
+                query=original_query,
+                answer=f"I've prepared a draft action: {proposed_action['label']}. Review it below and tap Create Draft Now to apply it to your ledger.",
+                date_range="Action Draft",
+                confidence=0.95,
+                is_estimated=False,
+                proposed_action=proposed_action,
+            )
+
+        # Monthly spending & expense breakdown
+        if any(w in q_lower for w in ["spend this month", "spent this month", "monthly spend", "how much did i spend", "my expenses"]):
+            now = datetime.now(timezone.utc)
+            monthly_out = [
+                t for t in transactions
+                if t.direction == TransactionDirection.OUTGOING
+                and t.status in [TransactionStatus.CONFIRMED, TransactionStatus.RESOLVED]
+                and t.transaction_date.year == now.year
+                and t.transaction_date.month == now.month
+            ]
+            total_m = sum(t.amount for t in monthly_out)
+            cat_totals: Dict[str, float] = {}
+            for t in monthly_out:
+                c_name = t.category or "General"
+                cat_totals[c_name] = cat_totals.get(c_name, 0.0) + t.amount
+            top_cats = sorted(cat_totals.items(), key=lambda kv: kv[1], reverse=True)[:3]
+            breakdown = ", ".join(f"{k}: ₹{v:,.0f}" for k, v in top_cats)
+            ans = f"You have recorded ₹{total_m:,.2f} in outgoing transactions across {len(monthly_out)} entries this month."
+            if breakdown:
+                ans += f" Top categories: {breakdown}."
+            return AIQueryResponse(
+                query=original_query,
+                answer=ans,
+                date_range=now.strftime("%B %Y"),
+                confidence=0.96,
+                is_estimated=False,
+                proposed_action=proposed_action,
+            )
+
+        # Budgets & EMI status summary
+        if "budget" in q_lower:
+            if not budgets:
+                return AIQueryResponse(
+                    query=original_query,
+                    answer="You haven't configured monthly budgets yet. Say e.g. 'Create food budget 5000' and I'll prepare a draft for you.",
+                    confidence=0.95,
+                    is_estimated=False,
+                    proposed_action=proposed_action,
+                )
+            lines = [f"- {b.category}: ₹{b.spent_amount:,.0f} / ₹{b.monthly_limit:,.0f} ({b.progress_percentage:.0f}%)" for b in budgets[:6]]
+            return AIQueryResponse(
+                query=original_query,
+                answer="Your current monthly budgets:\n" + "\n".join(lines),
+                confidence=0.96,
+                is_estimated=False,
+                proposed_action=proposed_action,
+            )
+
+        if "emi" in q_lower or "debt" in q_lower or "loan balance" in q_lower:
+            active_emis = [e for e in emis if e.status == "active"]
+            total_emi = sum(e.emi_amount for e in active_emis if e.direction == "payable")
+            ans = (
+                f"Outstanding friend payables: ₹{kpis.total_payable:,.2f}. "
+                f"Active payable EMIs: {len(active_emis)} totaling ₹{total_emi:,.2f}/month."
+            )
+            return AIQueryResponse(
+                query=original_query,
+                answer=ans,
+                confidence=0.95,
+                is_estimated=False,
+                proposed_action=proposed_action,
+            )
 
         # 1. "Who owes me the most?" or "Who owes me?"
         if "who owes me the most" in q_lower or "highest pending" in q_lower:
@@ -518,5 +693,6 @@ class HisabPayAIService:
             answer=overview,
             date_range="All-time to date",
             confidence=0.90,
-            is_estimated=False
+            is_estimated=False,
+            proposed_action=proposed_action,
         )

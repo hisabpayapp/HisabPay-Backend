@@ -1,7 +1,9 @@
 import io
 import csv
 import re
-from datetime import datetime
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from typing import List, Optional, Any
 import pandas as pd
 from app.models.schemas import (
@@ -151,6 +153,134 @@ class StatementParser:
         raise ValueError(
             "Could not identify a transaction table. Please use a statement with columns for date, description/narration, and debit/credit or amount."
         )
+
+    @classmethod
+    def _excel_col_to_index(cls, cell_ref: str) -> int:
+        letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+        index = 0
+        for ch in letters:
+            index = index * 26 + (ord(ch) - ord("A") + 1)
+        return max(0, index - 1)
+
+    @classmethod
+    def _extract_xlsx_rows_stdlib(cls, content_bytes: bytes) -> List[List[str]]:
+        """Parse first non-empty worksheet from an XLSX zip archive without external dependencies."""
+        with zipfile.ZipFile(io.BytesIO(content_bytes)) as archive:
+            names = archive.namelist()
+            shared_strings: List[str] = []
+            if "xl/sharedStrings.xml" in names:
+                root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                for si in root:
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        text_parts = [
+                            node.text or ""
+                            for node in si.iter()
+                            if node.tag.endswith("}t") or node.tag == "t"
+                        ]
+                        shared_strings.append("".join(text_parts))
+
+            sheet_paths = sorted(
+                n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            for sheet_path in sheet_paths:
+                sheet_root = ET.fromstring(archive.read(sheet_path))
+                rows: List[List[str]] = []
+                for elem in sheet_root.iter():
+                    if not (elem.tag.endswith("}row") or elem.tag == "row"):
+                        continue
+                    row_map: dict[int, str] = {}
+                    max_col = -1
+                    for cell in elem:
+                        if not (cell.tag.endswith("}c") or cell.tag == "c"):
+                            continue
+                        ref = cell.attrib.get("r", "")
+                        col_idx = cls._excel_col_to_index(ref) if ref else (max_col + 1)
+                        cell_type = cell.attrib.get("t", "")
+                        val_text = ""
+                        for child in cell:
+                            if child.tag.endswith("}v") or child.tag == "v":
+                                val_text = child.text or ""
+                            elif child.tag.endswith("}is") or child.tag == "is":
+                                val_text = "".join(
+                                    t.text or ""
+                                    for t in child.iter()
+                                    if t.tag.endswith("}t") or t.tag == "t"
+                                )
+                        if cell_type == "s" and val_text.isdigit():
+                            idx = int(val_text)
+                            val_text = shared_strings[idx] if idx < len(shared_strings) else ""
+                        row_map[col_idx] = val_text.strip()
+                        if col_idx > max_col:
+                            max_col = col_idx
+                    if max_col >= 0:
+                        row_list = [row_map.get(i, "") for i in range(max_col + 1)]
+                        if any(c.strip() for c in row_list):
+                            rows.append(row_list)
+                if rows:
+                    return rows
+        return []
+
+    @classmethod
+    def parse_xlsx_bytes(
+        cls,
+        content_bytes: bytes,
+        contacts: List[ContactResponse],
+        existing_transactions: List[TransactionResponse]
+    ) -> ImportPreviewResponse:
+        """Parse Excel (.xlsx) bank/UPI statement workbooks with header detection."""
+        rows: List[List[str]] = []
+        try:
+            sheets = pd.read_excel(io.BytesIO(content_bytes), sheet_name=None, header=None)
+            for _, frame in sheets.items():
+                if not frame.empty:
+                    rows = [
+                        ["" if pd.isna(v) else str(v).strip() for v in row]
+                        for row in frame.values.tolist()
+                    ]
+                    rows = [r for r in rows if any(c for c in r)]
+                    if rows:
+                        break
+        except Exception:
+            rows = []
+
+        if not rows:
+            rows = cls._extract_xlsx_rows_stdlib(content_bytes)
+
+        if not rows:
+            return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
+
+        header_idx = 0
+        for idx, row in enumerate(rows[:20]):
+            joined = " ".join(c.lower() for c in row if c)
+            has_date = any(k in joined for k in ["date", "txn", "value"])
+            has_money = any(k in joined for k in ["amount", "debit", "credit", "withdrawal", "deposit", "narration", "description"])
+            if has_date and has_money:
+                header_idx = idx
+                break
+
+        headers = rows[header_idx]
+        date_col_indices = {i for i, h in enumerate(headers) if "date" in h.lower()}
+        normalized_rows = [headers]
+        for raw_row in rows[header_idx + 1:]:
+            padded = raw_row + [""] * max(0, len(headers) - len(raw_row))
+            cleaned_row: List[str] = []
+            for col_i, cell_val in enumerate(padded[:len(headers)]):
+                if col_i in date_col_indices and re.fullmatch(r"\d{5}(?:\.\d+)?", cell_val):
+                    try:
+                        serial_days = float(cell_val)
+                        if 30000 <= serial_days <= 65000:
+                            dt = datetime(1899, 12, 30) + timedelta(days=int(serial_days))
+                            cell_val = dt.strftime("%Y-%m-%d")
+                    except Exception:
+                        pass
+                cleaned_row.append(cell_val)
+            if any(c.strip() for c in cleaned_row):
+                normalized_rows.append(cleaned_row)
+
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerows(normalized_rows)
+        return cls.parse_csv_content(output.getvalue(), contacts, existing_transactions)
 
     @classmethod
     def parse_csv_content(

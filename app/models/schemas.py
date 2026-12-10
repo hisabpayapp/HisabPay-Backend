@@ -381,6 +381,7 @@ class AIQueryResponse(BaseModel):
     confidence: float
     is_estimated: bool = False
     supporting_data: Optional[Dict[str, Any]] = None
+    proposed_action: Optional[Dict[str, Any]] = None
 
 class VoiceParseRequest(BaseModel):
     raw_transcript: str
@@ -740,3 +741,92 @@ class AIPredictionResponse(BaseModel):
     confidence: float
     category_predictions: List[CategoryPrediction] = Field(default_factory=list)
     saving_suggestions: List[str] = Field(default_factory=list)
+
+
+# --- Unified Transaction Engine: Reconciliation, Health, Timeline & Account Rails ---
+class ReconciliationCandidate(BaseModel):
+    candidate_id: str
+    primary_transaction: TransactionResponse
+    matched_transaction: TransactionResponse
+    match_reason: str
+    confidence: float
+
+
+class ReconcileApplyRequest(BaseModel):
+    primary_transaction_id: str
+    duplicate_transaction_id: str
+    action: str = Field(default="mark_duplicate")  # mark_duplicate, link_repayment
+
+
+class ReconcileApplyResponse(BaseModel):
+    status: str
+    primary_transaction_id: str
+    duplicate_transaction_id: str
+    action: str
+    message: str
+
+
+class PaymentRailSummary(BaseModel):
+    method: str
+    label: str
+    transaction_count: int
+    total_inflow: float
+    total_outflow: float
+    net_flow: float
+
+
+class SourcesSummaryResponse(BaseModel):
+    sources: List[DataSourceItem] = Field(default_factory=list)
+    rails: List[PaymentRailSummary] = Field(default_factory=list)
+    total_tracked_inflow: float
+    total_tracked_outflow: float
+    note: str
+
+
+class FinancialHealthComponent(BaseModel):
+    key: str
+    label: str
+    score: int
+    max_score: int
+    metric_value: str
+    status: str  # strong, moderate, attention
+
+
+class FinancialHealthResponse(BaseModel):
+    overall_score: int
+    grade: str
+    savings_rate_pct: float
+    debt_to_outflow_ratio: float
+    recurring_monthly_burden: float
+    budget_adherence_pct: float
+    goals_progress_pct: float
+    net_worth_ledger: float
+    components: List[FinancialHealthComponent] = Field(default_factory=list)
+    recommendations: List[str] = Field(default_factory=list)
+
+
+class DetectedSubscriptionItem(BaseModel):
+    merchant: str
+    average_amount: float
+    frequency: str
+    occurrences: int
+    last_paid_date: Optional[str] = None
+    next_due_estimate: Optional[str] = None
+    category: str = "Subscriptions"
+    already_tracked: bool = False
+    sample_transaction_ids: List[str] = Field(default_factory=list)
+
+
+class TimelineFeedItem(BaseModel):
+    id: str
+    item_type: str  # transaction, bill_due, emi_due, goal_milestone, budget_alert
+    title: str
+    subtitle: str
+    amount: float
+    currency: str = "INR"
+    direction: Optional[str] = None
+    timestamp: str
+    badge: str
+    status: str
+    contact_id: Optional[str] = None
+    source: Optional[str] = None

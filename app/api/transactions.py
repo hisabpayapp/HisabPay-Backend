@@ -7,10 +7,15 @@ from app.models.schemas import (
     TransactionUpdate,
     TransactionStatus,
     TransactionDirection,
+    TransactionClassification,
+    TransactionSource,
     NotificationParseRequest,
     NotificationParseResponse,
     ScreenshotParseRequest,
-    ScreenshotParseResponse
+    ScreenshotParseResponse,
+    ReconciliationCandidate,
+    ReconcileApplyRequest,
+    ReconcileApplyResponse
 )
 from app.services.data_store import db
 from app.services.statement_parser import StatementParser
@@ -70,6 +75,144 @@ def get_pending_review_transactions(current_user: dict = Depends(get_current_use
     """Retrieve all transactions queued for user review/confirmation (from imports or notifications)."""
     user_id = current_user["uid"]
     return db.get_transactions(user_id=user_id, status=TransactionStatus.PENDING_REVIEW)
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@router.get("/reconcile/candidates", response_model=List[ReconciliationCandidate])
+def get_reconciliation_candidates(current_user: dict = Depends(get_current_user)):
+    """
+    Detect matching transactions across bank SMS, UPI notifications,
+    statement imports, and manual records for user-confirmed reconciliation.
+    """
+    user_id = current_user["uid"]
+    excluded = {TransactionStatus.REJECTED, TransactionStatus.REVERSED, TransactionStatus.DUPLICATE}
+    txns = [t for t in db.get_transactions(user_id=user_id) if t.status not in excluded]
+
+    candidates: List[ReconciliationCandidate] = []
+    seen_pairs = set()
+
+    def _source_rank(t: TransactionResponse) -> tuple:
+        status_rank = 0 if t.status == TransactionStatus.CONFIRMED else (1 if t.status == TransactionStatus.RESOLVED else 2)
+        src_order = {
+            TransactionSource.STATEMENT_IMPORT: 0,
+            TransactionSource.MANUAL: 1,
+            TransactionSource.VOICE: 2,
+            TransactionSource.NOTIFICATION: 3,
+            TransactionSource.SYSTEM: 4,
+        }
+        return (status_rank, src_order.get(t.source, 5))
+
+    for i in range(len(txns)):
+        for j in range(i + 1, len(txns)):
+            a, b = txns[i], txns[j]
+            if a.direction != b.direction or a.currency != b.currency:
+                continue
+            tolerance = max(1.0, a.amount * 0.01)
+            if abs(a.amount - b.amount) > tolerance:
+                continue
+
+            pair_key = tuple(sorted([a.id, b.id]))
+            if pair_key in seen_pairs:
+                continue
+
+            ref_a = (a.reference_id or "").strip().lower()
+            ref_b = (b.reference_id or "").strip().lower()
+            delta_seconds = abs((_to_utc(a.transaction_date) - _to_utc(b.transaction_date)).total_seconds())
+
+            reason = None
+            confidence = 0.0
+            if ref_a and ref_b and ref_a == ref_b:
+                confidence = 0.98
+                reason = f"Matching UTR / Ref ({a.reference_id.strip()}) across {a.source.value} and {b.source.value}"
+            elif a.source != b.source and delta_seconds <= 48 * 3600:
+                confidence = 0.89
+                reason = f"Cross-source match ({a.source.value} vs {b.source.value}) for {a.currency} {a.amount:,.2f} within 48h"
+            elif a.contact_id == b.contact_id and delta_seconds <= 6 * 3600:
+                confidence = 0.81
+                reason = f"Possible duplicate within 6h for {a.contact_name or 'contact'}"
+
+            if reason:
+                seen_pairs.add(pair_key)
+                if _source_rank(a) <= _source_rank(b):
+                    primary, matched = a, b
+                else:
+                    primary, matched = b, a
+                candidates.append(
+                    ReconciliationCandidate(
+                        candidate_id=f"{primary.id}__{matched.id}",
+                        primary_transaction=primary,
+                        matched_transaction=matched,
+                        match_reason=reason,
+                        confidence=confidence,
+                    )
+                )
+
+    candidates.sort(key=lambda item: item.confidence, reverse=True)
+    return candidates[:25]
+
+
+@router.post("/reconcile/merge", response_model=ReconcileApplyResponse)
+def apply_reconciliation(
+    payload: ReconcileApplyRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Apply user-confirmed reconciliation: mark duplicate or link as repayment."""
+    user_id = current_user["uid"]
+    if payload.primary_transaction_id == payload.duplicate_transaction_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot reconcile a transaction with itself.")
+
+    primary = db.get_transaction(user_id, payload.primary_transaction_id)
+    dup = db.get_transaction(user_id, payload.duplicate_transaction_id)
+    if not primary or not dup:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="One or both transactions were not found.")
+
+    if payload.action == "link_repayment":
+        db.update_transaction(
+            user_id,
+            dup.id,
+            TransactionUpdate(
+                status=TransactionStatus.CONFIRMED,
+                classification=TransactionClassification.REPAYMENT,
+                repayment_for_id=primary.id,
+                parent_loan_id=primary.id,
+                notes=f"Reconciled as repayment linked to {primary.id}",
+            ),
+        )
+        return ReconcileApplyResponse(
+            status="reconciled",
+            primary_transaction_id=primary.id,
+            duplicate_transaction_id=dup.id,
+            action="link_repayment",
+            message="Linked matched transaction as repayment and updated ledger.",
+        )
+
+    if dup.reference_id and not primary.reference_id:
+        db.update_transaction(
+            user_id,
+            primary.id,
+            TransactionUpdate(reference_id=dup.reference_id),
+        )
+
+    db.update_transaction(
+        user_id,
+        dup.id,
+        TransactionUpdate(
+            status=TransactionStatus.DUPLICATE,
+            notes=f"Reconciled as duplicate of {primary.id} ({primary.source.value})",
+        ),
+    )
+    return ReconcileApplyResponse(
+        status="reconciled",
+        primary_transaction_id=primary.id,
+        duplicate_transaction_id=dup.id,
+        action="mark_duplicate",
+        message="Marked matching record as duplicate; kept primary entry active.",
+    )
 
 @router.post("", response_model=TransactionResponse, status_code=status.HTTP_201_CREATED)
 def create_transaction(txn_in: TransactionCreate, current_user: dict = Depends(get_current_user)):

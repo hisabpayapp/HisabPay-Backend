@@ -30,11 +30,15 @@ def query_ai_assistant(
     user_id = current_user["uid"]
     contacts = db.get_contacts(user_id)
     transactions = db.get_transactions(user_id)
+    budgets = db.get_budgets(user_id)
+    emis = db.get_emis(user_id)
 
     return HisabPayAIService.query_ledger(
         user_query=payload.query,
         contacts=contacts,
-        transactions=transactions
+        transactions=transactions,
+        budgets=budgets,
+        emis=emis,
     )
 
 @router.post("/voice-parse", response_model=VoiceParseResponse)

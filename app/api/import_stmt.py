@@ -21,15 +21,15 @@ async def preview_statement(
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Parse CSV/TXT, text-based PDF, or DOCX bank statements.
+    Parse CSV/TXT, XLSX Excel, text-based PDF, or DOCX bank statements.
     Scanned/image-only PDFs require OCR and are rejected with a helpful message.
     """
     filename = (file.filename or "").lower()
     extension = filename.rsplit(".", 1)[-1] if "." in filename else ""
-    if extension not in {"csv", "txt", "pdf", "docx"}:
+    if extension not in {"csv", "txt", "xlsx", "pdf", "docx"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Supported formats: CSV, TXT, text-based PDF, and DOCX."
+            detail="Supported formats: CSV, TXT, XLSX, text-based PDF, and DOCX."
         )
 
     content_bytes = await file.read()
@@ -53,6 +53,8 @@ async def preview_statement(
                     detail="This PDF contains no selectable text. Scanned PDFs need OCR; please export a text-based statement or CSV."
                 )
             preview = StatementParser.parse_statement_text(extracted, contacts, transactions)
+        elif extension == "xlsx":
+            preview = StatementParser.parse_xlsx_bytes(content_bytes, contacts, transactions)
         elif extension == "docx":
             from docx import Document
             document = Document(BytesIO(content_bytes))
