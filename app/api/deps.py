@@ -1,52 +1,98 @@
 from typing import Optional
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from app.core.security import decode_access_token
+
 from app.core.config import settings
-from app.core.firebase import get_firestore_client
+from app.core.firebase import get_firebase_admin_app, get_firestore_client
+from app.core.security import decode_access_token
 from app.services.data_store import db
 
 security = HTTPBearer(auto_error=False)
 
-def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> dict:
-    """Verify Firebase ID tokens; allow legacy JWT only in non-production environments."""
-    if credentials is None:
-        raise HTTPException(status_code=401, detail="Firebase authentication required.",
-                            headers={"WWW-Authenticate": "Bearer"})
-    token = credentials.credentials
-    client = get_firestore_client()
-    claims = None
 
-    if client is not None:
-        try:
-            from firebase_admin import auth as firebase_auth
-            claims = firebase_auth.verify_id_token(token, check_revoked=True)
-        except Exception:
-            claims = None
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> dict:
+    """Authenticate Firebase ID tokens; legacy JWTs are accepted only in development."""
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Firebase authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = credentials.credentials
+    claims = None
+    firebase_error = None
+
+    try:
+        # Admin initialization and token verification must not depend on Firestore being reachable.
+        import firebase_admin.auth as firebase_auth
+
+        app = get_firebase_admin_app()
+        claims = firebase_auth.verify_id_token(token, app=app, check_revoked=True)
+    except Exception as exc:
+        firebase_error = exc
 
     if claims:
         uid = claims.get("uid") or claims.get("sub")
         if not uid:
             raise HTTPException(status_code=401, detail="Firebase token has no user identity.")
+
+        # Token verification succeeded. Require Firestore for user/data access; never silently
+        # switch authenticated production requests to volatile in-memory storage.
+        firestore_client = get_firestore_client()
+        if firestore_client is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="HisabPay database is temporarily unavailable. Please try again.",
+            )
+
+        # Read by Firebase UID first. Existing user documents and their subcollections are untouched.
         user = db.get_user_by_id(uid)
-        if not user:
-            now_user = {
+        if user is None:
+            email = (claims.get("email") or "").strip().lower()
+            display_name = (
+                claims.get("name")
+                or (email.split("@")[0] if email else None)
+                or "HisabPay User"
+            )
+            user = db.create_user({
                 "uid": uid,
-                "email": (claims.get("email") or "").lower(),
-                "name": claims.get("name") or claims.get("email", "").split("@")[0] or "HisabPay User",
+                "email": email,
+                "name": display_name,
                 "phone": claims.get("phone_number"),
-            }
-            user = db.create_user(now_user)
+            })
+        else:
+            # Only fill absent profile fields; never replace existing profile values or financial data.
+            missing_fields = {}
+            email = (claims.get("email") or "").strip().lower()
+            name = claims.get("name")
+            phone = claims.get("phone_number")
+            if not user.get("email") and email:
+                missing_fields["email"] = email
+            if not user.get("name") and name:
+                missing_fields["name"] = name
+            if not user.get("phone") and phone:
+                missing_fields["phone"] = phone
+            if missing_fields:
+                user = db.update_user(uid, missing_fields) or {**user, **missing_fields}
         return user
 
+    # Temporary compatibility for old installations in development only.
     if settings.ENVIRONMENT.lower() not in {"production", "prod"}:
         payload = decode_access_token(token)
         if payload:
             uid = payload.get("sub") or payload.get("uid")
-            user = db.get_user_by_id(uid) if uid else None
-            if user:
-                return user
+            legacy_user = db.get_user_by_id(uid) if uid else None
+            if legacy_user:
+                return legacy_user
 
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Invalid, expired, or revoked Firebase ID token.",
-                        headers={"WWW-Authenticate": "Bearer"})
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid, expired, or revoked Firebase ID token."
+        if firebase_error is None
+        else "Firebase authentication could not verify this token. Check the backend Firebase Admin credentials and project ID.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )

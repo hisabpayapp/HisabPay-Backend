@@ -20,17 +20,3 @@ secrets/
 .pytest_cache/
 *firebase-adminsdk*.json
 
-.env
-.env.*
-!.env.example
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-secrets/
-.pytest_cache/
-*firebase-adminsdk*.json
-*service-account*.json
-serviceAccountKey*.json
-*.pem
-*.key
