@@ -22,6 +22,7 @@ from app.api import (
     budgets,
     subscriptions,
     emis,
+    detection,
 )
 
 @asynccontextmanager
@@ -67,6 +68,7 @@ app.include_router(receipts.router, prefix="/api")
 app.include_router(budgets.router, prefix="/api")
 app.include_router(subscriptions.router, prefix="/api")
 app.include_router(emis.router, prefix="/api")
+app.include_router(detection.router, prefix="/api")
 
 @app.get("/")
 def root():

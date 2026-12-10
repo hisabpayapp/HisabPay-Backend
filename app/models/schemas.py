@@ -154,6 +154,14 @@ class TransactionBase(BaseModel):
     confidence_reasons: List[str] = Field(default_factory=list)
     is_offline_draft: bool = False
     voice_raw_text: Optional[str] = None
+    amount_paise: Optional[int] = None
+    merchant: Optional[str] = None
+    sender: Optional[str] = None
+    receiver: Optional[str] = None
+    transaction_reference: Optional[str] = None
+    account_identifier: Optional[str] = None
+    fingerprint_hash: Optional[str] = None
+    source_event_ids: List[str] = Field(default_factory=list)
 
 class TransactionCreate(TransactionBase):
     pass
