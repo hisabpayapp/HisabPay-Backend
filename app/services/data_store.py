@@ -237,7 +237,19 @@ class DataStore:
     @_persist_user_state
     def get_contacts(self, user_id: str) -> List[ContactResponse]:
         user_contacts = self._contacts.get(user_id, {})
-        return [ContactResponse(**c) for c in user_contacts.values()]
+        now = datetime.now(timezone.utc)
+        results: List[ContactResponse] = []
+        for c in user_contacts.values():
+            cleaned = dict(c)
+            if not cleaned.get("email"):
+                cleaned["email"] = None
+            if not cleaned.get("created_at"):
+                cleaned["created_at"] = now
+            if not cleaned.get("updated_at"):
+                cleaned["updated_at"] = cleaned["created_at"]
+            cleaned.setdefault("user_id", user_id)
+            results.append(ContactResponse(**cleaned))
+        return results
 
     @_persist_user_state
     def get_contact(self, user_id: str, contact_id: str) -> Optional[ContactResponse]:
