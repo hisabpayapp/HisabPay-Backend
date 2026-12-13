@@ -1,6 +1,8 @@
+import logging
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal
+from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 from firebase_admin import firestore
@@ -17,6 +19,7 @@ from app.models.detection_schemas import (
     DetectionSettingsModel,
     DetectionSettingsUpdate,
     DetectionStatusResponse,
+    NotificationClassificationEnum,
 )
 from app.models.schemas import (
     PaymentMethod,
@@ -32,6 +35,9 @@ from app.services.notification_detection_service import (
     analyze_and_validate_event,
     redact_sensitive_preview,
 )
+
+
+logger = logging.getLogger("hisabpay.detection")
 
 
 def _map_payment_method(raw: Optional[str], source_app: str) -> PaymentMethod:
@@ -58,6 +64,17 @@ def _parse_iso_datetime(iso_str: str) -> datetime:
         return datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
     except Exception:
         return datetime.now(timezone.utc)
+
+
+def _firestore_safe(value):
+    """Unwrap Python Enum values recursively so google-cloud-firestore never raises serialization errors."""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {str(k): _firestore_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_firestore_safe(v) for v in value]
+    return value
 
 
 class DetectionStore:
@@ -104,13 +121,14 @@ class DetectionStore:
         updated = DetectionSettingsModel(**data)
 
         fs = get_firestore_client()
+        safe_settings = _firestore_safe(updated.model_dump())
         if fs is not None:
             self._user_root(fs, uid).collection("detection_settings").document("preferences").set(
-                updated.model_dump(), merge=True
+                safe_settings, merge=True
             )
 
         with self._lock:
-            self._settings[uid] = updated.model_dump()
+            self._settings[uid] = safe_settings
         return updated
 
     def _get_event_dict(self, uid: str, event_id: str) -> Optional[dict]:
@@ -123,13 +141,14 @@ class DetectionStore:
             return dict(self._events.get(uid, {}).get(event_id) or {}) or None
 
     def _save_event_dict(self, uid: str, event_dict: dict) -> None:
+        safe_dict = _firestore_safe(dict(event_dict))
         fs = get_firestore_client()
         if fs is not None:
-            self._user_root(fs, uid).collection("detection_events").document(event_dict["event_id"]).set(
-                event_dict, merge=True
+            self._user_root(fs, uid).collection("detection_events").document(safe_dict["event_id"]).set(
+                safe_dict, merge=True
             )
         with self._lock:
-            self._events.setdefault(uid, {})[event_dict["event_id"]] = dict(event_dict)
+            self._events.setdefault(uid, {})[safe_dict["event_id"]] = safe_dict
 
     def _link_event_to_transaction(self, uid: str, txn_id: str, event_id: str, extra_meta: Optional[dict] = None) -> None:
         with self._lock:
@@ -387,6 +406,8 @@ class DetectionStore:
         raw_preview_text = redact_sensitive_preview(payload.raw_text) if settings.store_redacted_preview else None
 
         if not analysis["eligible"]:
+            # Capture-first: unparsed UNKNOWN captures stay reviewable instead of disappearing
+            unparsed_capture = analysis["classification"] == NotificationClassificationEnum.UNKNOWN
             record = DetectionEventRecord(
                 event_id=payload.event_id,
                 user_id=uid,
@@ -394,7 +415,11 @@ class DetectionStore:
                 source_application=analysis["source_application"],
                 is_messaging_app=analysis["is_messaging_app"],
                 classification=analysis["classification"],
-                processing_status=DetectionProcessingStatus.REJECTED,
+                processing_status=(
+                    DetectionProcessingStatus.NEEDS_REVIEW
+                    if unparsed_capture
+                    else DetectionProcessingStatus.REJECTED
+                ),
                 amount_paise=analysis["amount_paise"],
                 amount_display=_paise_to_decimal_float(analysis["amount_paise"]),
                 currency=analysis["currency"],
@@ -549,6 +574,16 @@ class DetectionStore:
             updated_at=now,
         )
         self._save_event_dict(uid, record.model_dump())
+        logger.info(
+            "stage=BACKEND_EVENT_SAVED uid=%s event_id=%s pkg=%s class=%s status=%s conf=%s txn_id=%s",
+            uid[:6],
+            record.event_id,
+            record.package_name,
+            record.classification.value,
+            record.processing_status.value,
+            record.confidence_score,
+            record.transaction_id or "",
+        )
         return record
 
     def list_all_events(self, uid: str) -> List[DetectionEventRecord]:

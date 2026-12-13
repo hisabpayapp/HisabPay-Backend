@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
 from main import app
 from app.api.deps import get_current_user
-from app.services.detection_store import detection_store
+from app.models.detection_schemas import DetectionProcessingStatus
+from app.services.detection_store import detection_store, _firestore_safe
 from app.services.data_store import db as main_db
 from app.services.notification_detection_service import extract_amount_paise
 
@@ -254,3 +256,75 @@ def test_review_flow_pagination_and_user_isolation(client_factory):
     status_resp = client_a.get("/api/v1/detection/status").json()
     assert status_resp["transactions_created"] == 1
     assert status_resp["total_detected"] == 1
+
+
+def test_nbsp_currency_gpay_promo_combo_dlt_sms_and_unknown_capture_preservation(client_factory):
+    client = client_factory("test_user_alpha")
+
+    # 1. Non-breaking space currency from Google Pay / bank strings
+    assert extract_amount_paise("Paid ₹\u00A0500.00 to Zomato") == 50000
+
+    # 2. Google Pay payment with scratch-card promo suffix must NOT be dropped as PROMOTIONAL
+    r_gpay_promo = client.post(
+        "/api/v1/detection/events",
+        json={
+            "event_id": "evt_gpay_scratch_combo",
+            "package_name": "com.google.android.apps.nbu.paisa.user",
+            "raw_title": "Paid ₹200 to Zomato",
+            "raw_text": "Paid ₹200 to Zomato • You earned a scratch card!",
+            "original_notification_time_ms": 1700000300000,
+        },
+    )
+    assert r_gpay_promo.status_code == 201
+    d_promo = r_gpay_promo.json()
+    assert d_promo["amount_paise"] == 20000
+    assert d_promo["classification"] == "PAYMENT_SENT"
+    assert d_promo["processing_status"] == "SYNCED"
+
+    # 3. TRAI DLT header (-S) via Google Messages
+    r_dlt = client.post(
+        "/api/v1/detection/events",
+        json={
+            "event_id": "evt_dlt_hdfc_s",
+            "package_name": "com.google.android.apps.messaging",
+            "is_messaging_app": True,
+            "raw_title": "VM-HDFCBK-S",
+            "raw_text": "INR 1,200.00 spent on Card ending 4321 at Swiggy Ref 888777666555",
+            "original_notification_time_ms": 1700000310000,
+        },
+    )
+    assert r_dlt.status_code == 201
+    d_dlt = r_dlt.json()
+    assert d_dlt["amount_paise"] == 120000
+    assert d_dlt["classification"] == "BANK_DEBIT"
+    assert d_dlt["processing_status"] == "SYNCED"
+
+    # 4. Unparsed Google Pay capture without amount must stay reviewable (NEEDS_REVIEW), not REJECTED
+    r_unknown = client.post(
+        "/api/v1/detection/events",
+        json={
+            "event_id": "evt_gpay_unparsed_capture",
+            "package_name": "com.google.android.apps.nbu.paisa.user",
+            "raw_title": "Payment update",
+            "raw_text": "Tap to open activity in Google Pay",
+            "original_notification_time_ms": 1700000320000,
+        },
+    )
+    assert r_unknown.status_code == 201
+    d_unk = r_unknown.json()
+    assert d_unk["classification"] == "UNKNOWN"
+    assert d_unk["processing_status"] == "NEEDS_REVIEW"
+
+
+def test_firestore_safe_unwraps_enums_preserving_datetime():
+    dt = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    payload = {
+        "processing_status": DetectionProcessingStatus.SYNCED,
+        "items": [DetectionProcessingStatus.NEEDS_REVIEW, {"nested": DetectionProcessingStatus.REJECTED}],
+        "created_at": dt,
+    }
+    safe = _firestore_safe(payload)
+    assert type(safe["processing_status"]) is str
+    assert safe["processing_status"] == "SYNCED"
+    assert safe["items"] == ["NEEDS_REVIEW", {"nested": "REJECTED"}]
+    assert safe["created_at"] is dt

@@ -21,6 +21,16 @@ PACKAGE_DISPLAY_NAMES: Dict[str, str] = {
     "com.paytm.business": "Paytm Business",
     "in.org.npci.upiapp": "BHIM UPI",
     "com.google.android.apps.messaging": "Google Messages",
+    "com.dreamplug.androidapp": "CRED",
+    "in.amazon.mShop.android.shopping": "Amazon Pay",
+    "com.mobikwik_new": "MobiKwik",
+    "com.naviapp": "Navi",
+    "money.jupiter": "Jupiter",
+    "com.myairtelapp": "Airtel Thanks",
+    "com.snapwork.hdfc": "HDFC Bank",
+    "com.csam.icici.bank.imobile": "ICICI iMobile",
+    "com.sbi.lotusintouch": "SBI YONO",
+    "com.axis.mobile": "Axis Mobile",
 }
 
 TRAILING_BAL_REGEX = re.compile(
@@ -58,7 +68,7 @@ CREDIT_REGEX = re.compile(
 )
 UPI_REGEX = re.compile(r"(?i)\b(upi|vpa|utr|rrn|upi[\s-]*ref|gpay|google[\s-]*pay|phonepe|paytm|bhim|@\w+)\b")
 BANK_CONTEXT_REGEX = re.compile(
-    r"(?i)(?:\b(?:a/c|ac|acct|account|hdfc|icici|sbi|axis|kotak|idfc|indusind|bob|pnb|canara|rbl|yes[\s-]*bank|federal|imps|neft|rtgs|upi|vpa|utr|rrn|avl[\s-]*bal|bal|card[\s-]*xx|ending[\s-]*\d{4})\b|^[A-Z]{2}-[A-Z0-9]{4,8}$)"
+    r"(?i)(?:\b(?:a/c|ac|acct|account|hdfc|icici|sbi|axis|kotak|idfc|indusind|bob|pnb|canara|rbl|yes[\s-]*bank|federal|imps|neft|rtgs|upi|vpa|utr|rrn|avl[\s-]*bal|bal|card[\s-]*xx|card[\s-]*ending|spent|debited|credited|ending[\s-]*\d{4})\b|(?:^|\b)[A-Z]{2}-[A-Z0-9]{4,9}(?:-[STPG])?(?:\b|$))"
 )
 
 REF_PATTERNS = [
@@ -88,9 +98,21 @@ def parse_decimal_to_paise(raw_value: str) -> int:
         return 0
 
 
+def _normalize_spaces(text: str) -> str:
+    return (
+        text.replace("\u00a0", " ")
+        .replace("\u2009", " ")
+        .replace("\u202f", " ")
+        .replace("\u200b", "")
+    )
+
+
 def extract_amount_paise(text: str) -> int:
-    trimmed = TRAILING_BAL_REGEX.sub("", text).strip() or text
+    normalized = _normalize_spaces(text)
+    trimmed = TRAILING_BAL_REGEX.sub("", normalized).strip() or normalized
     match = AMOUNT_PREFIX_REGEX.search(trimmed) or AMOUNT_SUFFIX_REGEX.search(trimmed)
+    if not match and trimmed is not normalized:
+        match = AMOUNT_PREFIX_REGEX.search(normalized) or AMOUNT_SUFFIX_REGEX.search(normalized)
     if not match:
         return 0
     return parse_decimal_to_paise(match.group(1))
@@ -160,12 +182,14 @@ def classify_notification_text(
     text: str,
     is_messaging_app: bool,
 ) -> Tuple[NotificationClassificationEnum, bool, Optional[str]]:
-    combined = f"{title} {text}".strip()
+    normalized_title = _normalize_spaces(title)
+    normalized_text = _normalize_spaces(text)
+    combined = f"{normalized_title} {normalized_text}".strip()
     if not combined:
         return NotificationClassificationEnum.NON_FINANCIAL, False, "EMPTY_CONTENT"
 
     if is_messaging_app:
-        if not (BANK_CONTEXT_REGEX.search(title) or BANK_CONTEXT_REGEX.search(combined)):
+        if not (BANK_CONTEXT_REGEX.search(normalized_title) or BANK_CONTEXT_REGEX.search(combined)):
             return NotificationClassificationEnum.NON_FINANCIAL, False, "PERSONAL_SMS_IGNORED"
 
     has_amount = bool(AMOUNT_PREFIX_REGEX.search(combined) or AMOUNT_SUFFIX_REGEX.search(combined))
@@ -180,7 +204,7 @@ def classify_notification_text(
     ):
         return NotificationClassificationEnum.OTP_SECURITY, False, "OTP_WITH_AMOUNT_BLOCKED"
 
-    if PROMO_REGEX.search(combined) and not re.search(r"(?i)\b(debited|credited|paid to|received from)\b", combined):
+    if PROMO_REGEX.search(combined) and not (has_debit or has_credit):
         return NotificationClassificationEnum.PROMOTIONAL, False, "PROMOTIONAL"
 
     if CASHBACK_AD_REGEX.search(combined) and not has_credit:
